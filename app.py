@@ -161,15 +161,6 @@ st.markdown("""
         color: #0B2C5F !important;
         font-weight: 600 !important;
     }
-    .chart-card {
-        background: linear-gradient(180deg, #FFFFFF 0%, #F8FBFF 100%);
-        border: 1px solid #C6D8EC;
-        border-top: 4px solid #00A86B;
-        border-radius: 14px;
-        padding: 16px 18px 10px 18px;
-        margin-bottom: 14px;
-        box-shadow: 0 4px 14px rgba(11, 44, 95, 0.06);
-    }
     .login-card {
         background: #FFFFFF;
         border: 1px solid #C6D8EC;
@@ -202,14 +193,6 @@ st.markdown("""
         font-size: 0.87rem;
         color: #0F172A;
         box-shadow: 0 2px 6px rgba(11, 44, 95, 0.04);
-    }
-    .cctv-panel {
-        background: linear-gradient(180deg, #FFFFFF 0%, #F4F9FF 100%);
-        border: 1px solid #C6D8EC;
-        border-top: 4px solid #0B2C5F;
-        border-radius: 14px;
-        padding: 18px;
-        box-shadow: 0 4px 14px rgba(11, 44, 95, 0.06);
     }
     div.stButton > button[kind="primary"] {
         background: linear-gradient(90deg, #0072CE 0%, #00A86B 100%);
@@ -1987,7 +1970,6 @@ with tab_cctv:
                             kf_cols[i % 3].image(display_kf, caption=f"Frame {i+1} / {len(ai_keyframes)}", use_container_width=True)
 
     with col_arch:
-        st.markdown('<div class="chart-card">', unsafe_allow_html=True)
         st.markdown("#### 🧠 How StockSense Behavioral Theft Detection Works")
         st.markdown("""
         **Behavioral Theft Detection** analyzes 5-frame motion sequences (`0s → 0.6s → 1.2s → 1.8s → 2.4s`) in real time without facial recognition:
@@ -2002,7 +1984,6 @@ with tab_cctv:
         st.markdown("#### 📡 Edge Telemetry & Privacy")
         st.write("• **Privacy Compliance:** Anonymous Pose & Action Tracking (No Facial Recognition)")
         st.write("• **Alert Latency:** < 2.5 seconds from gesture to Manager Alert")
-        st.markdown('</div>', unsafe_allow_html=True)
 
 # ==========================================
 # TAB 3: WORKFORCE & AUDITOR EFFICIENCY + ACCESS MANAGEMENT (MANAGER ONLY)
@@ -2059,18 +2040,15 @@ if tab_workforce is not None:
             col_eff_chart, col_eff_admin = st.columns([1.25, 1], gap="large")
 
             with col_eff_chart:
-                st.markdown('<div class="chart-card">', unsafe_allow_html=True)
                 st.markdown("#### 📈 Verified Units by Auditor (Efficiency Comparison)")
                 st.caption("Live comparison of physical shelf items verified per field auditor.")
                 chart_eff = eff_df.set_index("User Account")[["Units Verified", "Unique SKUs Audited"]]
                 st.bar_chart(chart_eff, color=["#00A86B", "#0072CE"], horizontal=True, height=280)
-                st.markdown('</div>', unsafe_allow_html=True)
 
                 st.markdown("#### 📋 Detailed Auditor Performance Ledger")
                 st.dataframe(eff_df, use_container_width=True, hide_index=True)
 
             with col_eff_admin:
-                st.markdown('<div class="cctv-panel">', unsafe_allow_html=True)
                 st.markdown("#### 🔑 Grant Mobile Access to New Auditor")
                 st.caption("Provision a new mobile user account and PIN so they can log in from their smartphone.")
 
@@ -2115,8 +2093,6 @@ if tab_workforce is not None:
                         shared_db["users"][target_u]["active"] = True
                         st.success(f"Re-enabled mobile access for {target_u}.")
                         st.rerun()
-
-                st.markdown('</div>', unsafe_allow_html=True)
 
         render_workforce_efficiency()
 
@@ -2233,7 +2209,6 @@ if tab_dashboard is not None:
             col_chart1, col_chart2 = st.columns(2, gap="large")
 
             with col_chart1:
-                st.markdown('<div class="chart-card">', unsafe_allow_html=True)
                 st.markdown("#### 📊 Top 5 SKUs by Unit Variance (SAP vs. Vision)")
                 st.caption("Highlights the 5 products with the largest physical-to-ERP gap.")
                 top5_var_df = df.sort_values(by="abs_variance", ascending=False).head(5).copy()
@@ -2241,10 +2216,8 @@ if tab_dashboard is not None:
                 chart1_data = top5_var_df.set_index("Short Label")[["erp_qty", "physical_qty"]]
                 chart1_data.columns = ["SAP Book Qty", "AI Verified Qty"]
                 st.bar_chart(chart1_data, color=["#0B2C5F", "#00A86B"], horizontal=True, height=285)
-                st.markdown('</div>', unsafe_allow_html=True)
 
             with col_chart2:
-                st.markdown('<div class="chart-card">', unsafe_allow_html=True)
                 st.markdown("#### 💸 Top 5 SKUs by Revenue at Risk (SAR)")
                 st.caption("Prioritizes shelf replenishment by highest financial exposure.")
                 top5_risk_df = df[df["rev_at_risk"] > 0].sort_values(by="rev_at_risk", ascending=False).head(5).copy()
@@ -2255,7 +2228,6 @@ if tab_dashboard is not None:
                     st.bar_chart(chart2_data, color="#0072CE", horizontal=True, height=285)
                 else:
                     st.success("Zero phantom stock revenue leakage across all SKUs!")
-                st.markdown('</div>', unsafe_allow_html=True)
 
             st.write("")
 
