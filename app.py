@@ -226,10 +226,10 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- REGISTER TWO-WAY LIVE SHELF SCANNER COMPONENT (BACK CAMERA ONLY - REV01/REV03 UNCHANGED) ---
+# --- REGISTER TWO-WAY LIVE SHELF SCANNER COMPONENT (ANTI-FREEZE TIMEOUT + TRACK HEALTH GUARD) ---
 @st.cache_resource
 def get_live_scanner_component():
-    comp_dir = os.path.join(tempfile.gettempdir(), "stocksense_live_scanner_brand_v16")
+    comp_dir = os.path.join(tempfile.gettempdir(), "stocksense_live_scanner_brand_rev05")
     os.makedirs(comp_dir, exist_ok=True)
     index_path = os.path.join(comp_dir, "index.html")
     html_code = """<!DOCTYPE html>
@@ -310,6 +310,7 @@ let activeCamStream = null;
 let scanning = false;
 let intervalId = null;
 let inFlight = false;
+let inFlightStartedAt = 0;
 let currentFrameCounts = {};
 let currentFrameItems = [];
 let lastValidHtml = "";
@@ -346,8 +347,22 @@ function frameChangedSignificantly() {
   return (diff / (data.length / 16)) > 4.5;
 }
 
+function isCameraStreamHealthy() {
+  if (!activeCamStream || !video.srcObject) return false;
+  const tracks = activeCamStream.getVideoTracks();
+  if (!tracks || tracks.length === 0 || tracks[0].readyState !== "live") return false;
+  if (video.paused) {
+    video.play().catch(() => {});
+  }
+  return video.videoWidth > 0;
+}
+
 async function openBackCameraOnly() {
   try {
+    if (activeCamStream) {
+      activeCamStream.getTracks().forEach(t => t.stop());
+      activeCamStream = null;
+    }
     const tempStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
     const devices = await navigator.mediaDevices.enumerateDevices();
     const videoInputs = devices.filter(d => d.kind === "videoinput");
@@ -385,7 +400,7 @@ openBackCameraOnly();
 async function toggleAutoScan() {
   scanning = !scanning;
   if (scanning) {
-    if (!activeCamStream || !video.srcObject) {
+    if (!isCameraStreamHealthy()) {
       const ok = await openBackCameraOnly();
       if (!ok) { scanning = false; return; }
     }
@@ -402,24 +417,39 @@ async function toggleAutoScan() {
   }
 }
 
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function callGeminiPooled(base64Jpeg) {
   const prompt = `You are StockSense AI. Identify all grocery/household products in this frame and count the EXACT number of physical units currently visible. Map each product to its matching sap_id in this catalog: ${JSON.stringify(CATALOG)}. If a visible product is not in the catalog, set sap_id="SAP-UNMAPPED". Return ONLY valid JSON: {"items": [{"sap_id": "...", "name": "...", "text_read": "...", "count": 1}]}`;
-  const pool = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"];
+  const pool = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
 
   for (let i = 0; i < pool.length; i++) {
     const model = pool[(modelCursor + i) % pool.length];
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": API_KEY },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: "image/jpeg", data: base64Jpeg } }] }],
-          generationConfig: { responseMimeType: "application/json", temperature: 0.1 }
-        })
-      });
-      const data = await res.json();
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": API_KEY },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: "image/jpeg", data: base64Jpeg } }] }],
+            generationConfig: { responseMimeType: "application/json", temperature: 0.1 }
+          })
+        },
+        6000
+      );
       if (!res.ok) continue;
+      const data = await res.json();
+      if (!data.candidates || !data.candidates[0] || !data.candidates[0].content) continue;
       modelCursor = (modelCursor + i + 1) % pool.length;
       const rawText = data.candidates[0].content.parts[0].text;
       return { parsed: JSON.parse(rawText), usedModel: model };
@@ -429,8 +459,16 @@ async function callGeminiPooled(base64Jpeg) {
 }
 
 async function scanSingleNow(forceManual) {
-  if (inFlight || !API_KEY) return;
-  if (!activeCamStream || !video.srcObject) {
+  if (!API_KEY) return;
+  if (inFlight) {
+    if (Date.now() - inFlightStartedAt > 15000) {
+      inFlight = false;
+    } else {
+      return;
+    }
+  }
+
+  if (!isCameraStreamHealthy()) {
     const ok = await openBackCameraOnly();
     if (!ok) return;
   }
@@ -448,56 +486,60 @@ async function scanSingleNow(forceManual) {
   }
 
   inFlight = true;
+  inFlightStartedAt = Date.now();
   badge.innerText = "🔍 READING LABELS...";
   badge.style.color = "#0072CE";
 
-  canvas.width = 416;
-  canvas.height = Math.round((video.videoHeight / video.videoWidth) * 416);
-  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-  const b64 = canvas.toDataURL('image/jpeg', 0.70).split(',')[1];
+  try {
+    canvas.width = 416;
+    canvas.height = Math.round((video.videoHeight / video.videoWidth) * 416);
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    const b64 = canvas.toDataURL('image/jpeg', 0.70).split(',')[1];
 
-  const result = await callGeminiPooled(b64);
+    const result = await callGeminiPooled(b64);
 
-  if (result && result.parsed && result.parsed.items) {
-    badge.innerText = "● LIVE LOCK (" + result.usedModel + ")";
-    badge.style.color = "#047857";
+    if (result && result.parsed && result.parsed.items) {
+      badge.innerText = "● LIVE LOCK (" + result.usedModel + ")";
+      badge.style.color = "#047857";
 
-    let freshCounts = {};
-    let html = `<div style="color:#047857; font-weight:700; margin-bottom:6px;">✅ Live Shelf View (${new Date().toLocaleTimeString()})</div>`;
+      let freshCounts = {};
+      let html = `<div style="color:#047857; font-weight:700; margin-bottom:6px;">✅ Live Shelf View (${new Date().toLocaleTimeString()})</div>`;
 
-    if (result.parsed.items.length === 0) {
-      html += `<div style="color:#475569;">No product label in frame — pan camera toward a product...</div>`;
-    } else {
-      currentFrameItems = result.parsed.items;
-      result.parsed.items.forEach(it => {
-        if (it.sap_id && it.sap_id !== "SAP-UNMAPPED") {
-          freshCounts[it.sap_id] = (freshCounts[it.sap_id] || 0) + (it.count || 1);
+      if (result.parsed.items.length === 0) {
+        html += `<div style="color:#475569;">No product label in frame — pan camera toward a product...</div>`;
+      } else {
+        currentFrameItems = result.parsed.items;
+        result.parsed.items.forEach(it => {
+          if (it.sap_id && it.sap_id !== "SAP-UNMAPPED") {
+            freshCounts[it.sap_id] = (freshCounts[it.sap_id] || 0) + (it.count || 1);
+          }
+          const tagColor = it.sap_id === "SAP-UNMAPPED" ? "#D97706" : "#0072CE";
+          html += `<div style="border-left:3px solid #00A86B; padding-left:8px; margin-bottom:6px;">
+            <span style="color:${tagColor}; font-family:monospace; font-weight:700;">[${it.sap_id}]</span> <b>${it.name}</b> — In View: <b>${it.count} unit(s)</b><br/>
+            <span style="color:#475569; font-size:12px;">Read Text: "${it.text_read}"</span>
+          </div>`;
+        });
+        if (Object.keys(freshCounts).length > 0) {
+          currentFrameCounts = freshCounts;
         }
-        const tagColor = it.sap_id === "SAP-UNMAPPED" ? "#D97706" : "#0072CE";
-        html += `<div style="border-left:3px solid #00A86B; padding-left:8px; margin-bottom:6px;">
-          <span style="color:${tagColor}; font-family:monospace; font-weight:700;">[${it.sap_id}]</span> <b>${it.name}</b> — In View: <b>${it.count} unit(s)</b><br/>
-          <span style="color:#475569; font-size:12px;">Read Text: "${it.text_read}"</span>
-        </div>`;
-      });
-      if (Object.keys(freshCounts).length > 0) {
-        currentFrameCounts = freshCounts;
       }
+      lastValidHtml = html;
+      resultsEl.innerHTML = html;
+      sendToStreamlit("streamlit:setFrameHeight", { height: document.body.scrollHeight + 10 });
+    } else {
+      badge.innerText = "⏳ COOLING DOWN (HOLDING)";
+      badge.style.color = "#D97706";
     }
-    lastValidHtml = html;
-    resultsEl.innerHTML = html;
-    sendToStreamlit("streamlit:setFrameHeight", { height: document.body.scrollHeight + 10 });
-  } else {
-    badge.innerText = "⏳ COOLING DOWN (HOLDING)";
-    badge.style.color = "#D97706";
+  } finally {
+    inFlight = false;
   }
-  inFlight = false;
 }
 </script>
 </body>
 </html>"""
     with open(index_path, "w", encoding="utf-8") as f:
         f.write(html_code)
-    return components.declare_component("stocksense_live_scanner_brand_v16", path=comp_dir)
+    return components.declare_component("stocksense_live_scanner_brand_rev05", path=comp_dir)
 
 live_scanner_component = get_live_scanner_component()
 
@@ -776,7 +818,7 @@ async function runBurstCheck(forceManual) {
 - Recommended actions must follow non-confrontational retail loss-prevention policy (monitor via camera, offer friendly customer service in aisle, alert licensed security before POS exit—never instruct staff to search pockets).
 Return ONLY valid JSON: {"theft_detected": true/false, "behavior_type": "...", "confidence_pct": 85, "suspect_bbox_1000": [150, 220, 880, 780], "description": "...", "recommended_action": "..."}`;
 
-  const pool = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"];
+  const pool = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
   for (let i = 0; i < pool.length; i++) {
     const model = pool[(modelCursor + i) % pool.length];
     try {
@@ -1004,7 +1046,7 @@ if "last_annotated_img" not in st.session_state:
 if "last_barcode_hits" not in st.session_state:
     st.session_state.last_barcode_hits = []
 if "active_model_used" not in st.session_state:
-    st.session_state.active_model_used = "gemini-3.5-flash-lite"
+    st.session_state.active_model_used = "gemini-2.5-flash-lite"
 if "processed_live_event_id" not in st.session_state:
     st.session_state.processed_live_event_id = None
 if "live_sync_feedback" not in st.session_state:
@@ -1089,7 +1131,7 @@ def scan_local_barcodes(pil_image: Image.Image, catalog: list):
 
 
 def call_gemini_schema_with_failover(client: genai.Client, contents: list, schema_cls):
-    model_chain = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]
+    model_chain = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
     last_err = None
 
     for model_name in model_chain:
@@ -1109,8 +1151,8 @@ def call_gemini_schema_with_failover(client: genai.Client, contents: list, schem
             except Exception as err:
                 last_err = err
                 err_str = str(err)
-                if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str or "high demand" in err_str.lower():
-                    time.sleep(0.6 * (attempt + 1))
+                if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str or "404" in err_str or "high demand" in err_str.lower():
+                    time.sleep(0.5 * (attempt + 1))
                     continue
                 raise err
 
@@ -1538,17 +1580,17 @@ with bar_c2:
         st.session_state.authenticated_user = None
         st.rerun()
 
-# --- ROLE-BASED NAVIGATION TABS (5 TABS FOR MANAGER, 2 TABS FOR MOBILE AUDITOR) ---
+# --- ROLE-BASED NAVIGATION TABS (REV05 ORDER: AUDITING, THEFT DETECTION, WORKFORCE, ALERTS, EXECUTIVE DASHBOARD) ---
 theft_count = len(shared_db["theft_alerts"])
 alerts_tab_label = f"📲 Automated Store Alerts (🚨 {theft_count})" if theft_count > 0 else "📲 Automated Store Alerts"
 
 if active_role == "Manager":
-    tab_scanner, tab_dashboard, tab_workforce, tab_alerts, tab_cctv = st.tabs([
+    tab_scanner, tab_cctv, tab_workforce, tab_alerts, tab_dashboard = st.tabs([
         "🎥 Live Field Auditor Scanner",
-        "📊 Manager Executive Dashboard (Live)",
+        "🛡️ Behavioral Theft Detection",
         "👥 Workforce & Auditor Efficiency",
         alerts_tab_label,
-        "🛡️ Behavioral Theft Detection",
+        "📊 Manager Executive Dashboard (Live)",
     ])
 else:
     tab_scanner, tab_cctv = st.tabs([
@@ -1560,7 +1602,7 @@ else:
     tab_alerts = None
 
 # ==========================================
-# TAB 1: CONTINUOUS LIVE VIEWFINDER (BACK CAMERA ONLY)
+# TAB 1: CONTINUOUS LIVE VIEWFINDER (AUDITING)
 # ==========================================
 with tab_scanner:
     col_cam, col_list = st.columns([1.1, 1], gap="large")
@@ -1594,7 +1636,7 @@ with tab_scanner:
             live_event = live_scanner_component(
                 api_key=active_gemini_key,
                 catalog=catalog_payload,
-                key="live_field_cam_brand_v16",
+                key="live_field_cam_brand_rev05",
             )
 
             if isinstance(live_event, dict) and live_event.get("event_id"):
@@ -1628,7 +1670,7 @@ with tab_scanner:
                             "timestamp": datetime.now().strftime("%H:%M:%S"),
                             "user": current_user,
                             "source": "Live Field Viewfinder",
-                            "model": "gemini-3.5-flash-lite",
+                            "model": "gemini-2.5-flash-lite",
                             "summary": "Live continuous shelf push",
                             "matched": matched_updates,
                             "items": [
@@ -1782,129 +1824,185 @@ with tab_scanner:
             st.success(f"Audit posted to SAP S/4HANA by {current_user}!")
 
 # ==========================================
-# TAB 2: MANAGER EXECUTIVE DASHBOARD (MANAGER ONLY)
+# TAB 2: BEHAVIORAL THEFT DETECTION (AVAILABLE TO BOTH MANAGER & AUDITOR)
 # ==========================================
-if tab_dashboard is not None:
-    with tab_dashboard:
-        @st.fragment(run_every=4)
-        def render_live_manager_dashboard():
-            df = pd.DataFrame(shared_db["inventory"])
-            df["variance"] = df["physical_qty"] - df["erp_qty"]
-            df["abs_variance"] = df["variance"].abs()
-            df["rev_at_risk"] = df.apply(lambda r: abs(r["variance"]) * r["price"] if r["variance"] < 0 else 0.0, axis=1)
-            df["status"] = df.apply(
-                lambda r: "🔴 Stockout" if r["physical_qty"] == 0 else ("🟠 Low Stock" if r["physical_qty"] <= r["reorder_pt"] else "🟢 Optimal"),
-                axis=1,
+with tab_cctv:
+    st.subheader("🛡️ Behavioral Theft Detection")
+    st.caption("Analyzes a 5-frame sequence (2.4 seconds) on the mobile rear camera to detect item concealment in pockets/bags or rapid shelf sweeping in real time.")
+
+    col_cctv, col_arch = st.columns([1.25, 1], gap="large")
+
+    with col_cctv:
+        cam_select = st.selectbox(
+            "Select Store Zone / Camera Channel:",
+            [
+                "CAM-04 • Aisle C2 (Dairy & Infant Formula — High Shrinkage Zone)",
+                "CAM-07 • Aisle G1 (Personal Care & Cosmetics)",
+                "CAM-02 • Aisle A1 (Cooking Oils & Pantry)",
+            ],
+        )
+        aisle_label = cam_select.split("•")[1].strip() if "•" in cam_select else "Aisle C2"
+        cam_code = cam_select.split("•")[0].strip()
+
+        cctv_source = st.radio(
+            "Detection Mode:",
+            [
+                "📹 Live Camera Theft Detector",
+                "🎞️ Upload Test Video Clip (.mp4 / .mov)",
+            ],
+            horizontal=True,
+        )
+
+        if cctv_source == "📹 Live Camera Theft Detector":
+            cctv_event = mobile_theft_cam_component(
+                api_key=active_gemini_key,
+                cam_code=cam_code,
+                aisle=aisle_label,
+                key="mobile_theft_cam_rev04",
             )
 
-            total_skus = len(df)
-            audited_skus = len(df[df["physical_qty"] > 0])
-            progress_pct = audited_skus / total_skus if total_skus > 0 else 0.0
-            total_erp = int(df["erp_qty"].sum())
-            total_phys = int(df["physical_qty"].sum())
-            accuracy = round((min(total_phys, total_erp) / total_erp) * 100, 1) if total_erp > 0 else 100.0
-            rev_risk = df["rev_at_risk"].sum()
-            alerts_count = len(df[df["physical_qty"] <= df["reorder_pt"]])
+            if isinstance(cctv_event, dict) and cctv_event.get("alert_id"):
+                al_id = cctv_event["alert_id"]
+                if st.session_state.last_cctv_alert_id != al_id:
+                    st.session_state.last_cctv_alert_id = al_id
+                    shared_db["theft_alerts"].insert(0, {
+                        "timestamp": cctv_event.get("timestamp", datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")),
+                        "camera_id": cctv_event.get("camera_id", cam_code),
+                        "aisle": cctv_event.get("aisle", aisle_label),
+                        "reported_by": current_user,
+                        "behavior_type": cctv_event.get("behavior_type", "Suspicious Concealment"),
+                        "confidence_pct": cctv_event.get("confidence_pct", 88),
+                        "description": cctv_event.get("description", "AI detected suspicious item concealment."),
+                        "recommended_action": cctv_event.get("recommended_action", "Continue live camera tracking, offer friendly aisle assistance, and notify licensed security supervisor near POS exit."),
+                    })
+                    st.toast("🚨 Theft alert dispatched to Manager Dashboard!", icon="🚨")
+                    st.rerun()
 
-            st.markdown(f"### 📡 Live Store Audit Progress: **{audited_skus} / {total_skus} SKUs Verified** ({progress_pct*100:.0f}%)")
-            st.progress(progress_pct)
-            st.caption(f"Auto-syncing live from field auditors • Last SAP status: {shared_db['last_sync']}")
+            st.markdown("---")
+            st.markdown("##### ⚡ Quick Demo Trigger: Simulate Theft Alert")
+            sim_behavior = st.selectbox(
+                "Simulated Behavioral Event:",
+                [
+                    "Item Concealment in Jacket / Personal Bag (2 units removed from shelf)",
+                    "Rapid Shelf Sweeping into Backpack (High-Value Dairy/Formula)",
+                ],
+                key="sim_beh_select",
+            )
+            if st.button("🚨 Send Simulated Theft Alert to Manager", type="primary", use_container_width=True):
+                now_str = datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")
+                shared_db["theft_alerts"].insert(0, {
+                    "timestamp": now_str,
+                    "camera_id": cam_code,
+                    "aisle": aisle_label,
+                    "reported_by": current_user,
+                    "behavior_type": sim_behavior,
+                    "confidence_pct": 94,
+                    "description": f"Behavioral action model detected hand-to-bag concealment gesture at {aisle_label} without placing items in a store basket.",
+                    "recommended_action": "Continue live camera tracking, offer friendly customer assistance in aisle, and notify licensed security supervisor near POS exit.",
+                })
+                st.error(f"🚨 Theft alert dispatched at {now_str} to Manager's Automated Store Alerts!")
+                st.rerun()
 
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("Field Audit Progress", f"{audited_skus} / {total_skus} SKUs", f"{total_phys} physical units counted")
-            k2.metric("Inventory Accuracy", f"{accuracy}%", f"{total_phys - total_erp:+d} units vs SAP")
-            k3.metric("Revenue at Risk", f"SAR {rev_risk:,.2f}", "Phantom stock exposure", delta_color="inverse")
-            k4.metric("Active Alerts", f"{alerts_count} Stock | {len(shared_db['theft_alerts'])} Security", "SAP PO & Theft triggers")
+        else:
+            cctv_clip = st.file_uploader("Upload Aisle Video Clip (.mp4, .mov)", type=["mp4", "mov", "avi"])
+            if cctv_clip is not None:
+                raw_bytes = cctv_clip.read()
+                file_sig = f"{cctv_clip.name}_{len(raw_bytes)}"
+                if st.session_state.last_cctv_file_sig != file_sig:
+                    st.session_state.last_cctv_file_sig = file_sig
+                    st.session_state.last_cctv_verdict = None
 
-            if shared_db["activity_log"]:
-                with st.expander(f"📲 Live Field Auditor Feed ({len(shared_db['activity_log'])} scans received)", expanded=True):
-                    for log in shared_db["activity_log"][:5]:
-                        matched_txt = ", ".join(log["matched"]) if log["matched"] else "Unmapped catalog item"
-                        who = log.get("user", "Field Auditor")
-                        st.markdown(
-                            f"<div class='feed-item'><strong>[{log['timestamp']}] 👤 {who} ({log['source']}):</strong> {matched_txt}</div>",
-                            unsafe_allow_html=True,
+                h264_bytes, preview_frames, ai_keyframes, duration_sec = prepare_cctv_browser_playback(raw_bytes)
+
+                verdict_dict = st.session_state.last_cctv_verdict
+                evidence_img = None
+                if verdict_dict and verdict_dict.get("theft_detected") and ai_keyframes:
+                    k_idx = min(len(ai_keyframes) - 1, max(0, int(verdict_dict.get("key_frame_index", len(ai_keyframes))) - 1))
+                    evidence_img = draw_theft_bbox_on_frame(
+                        ai_keyframes[k_idx],
+                        verdict_dict.get("suspect_bbox_1000", [150, 220, 880, 780]),
+                        f"🚨 {verdict_dict['behavior_type']} ({verdict_dict['confidence_pct']}%)",
+                    )
+
+                render_cctv_monitor_box(
+                    cam_code=cam_code,
+                    aisle_label=aisle_label,
+                    h264_bytes=h264_bytes,
+                    preview_frames=preview_frames,
+                    duration_sec=duration_sec,
+                    verdict=verdict_dict,
+                    evidence_frame=evidence_img,
+                )
+
+                if st.button("🔍 Run Behavioral Theft Analysis on Video Clip", type="primary", use_container_width=True):
+                    with st.spinner("Analyzing shopper posture & hand-to-pocket concealment across frames..."):
+                        try:
+                            if not ai_keyframes:
+                                st.error("Could not read frames from uploaded video clip.")
+                            else:
+                                verdict = analyze_cctv_theft_behavior(ai_keyframes, cam_code, active_gemini_key)
+                                st.session_state.last_cctv_verdict = verdict.model_dump()
+                                now_str = datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")
+                                if verdict.theft_detected:
+                                    shared_db["theft_alerts"].insert(0, {
+                                        "timestamp": now_str,
+                                        "camera_id": cam_code,
+                                        "aisle": aisle_label,
+                                        "reported_by": current_user,
+                                        "behavior_type": verdict.behavior_type,
+                                        "confidence_pct": verdict.confidence_pct,
+                                        "description": verdict.description,
+                                        "recommended_action": verdict.recommended_action,
+                                    })
+                                    st.rerun()
+                                else:
+                                    st.rerun()
+                        except Exception as ex:
+                            st.error(f"Video analysis error: {ex}")
+
+                if verdict_dict:
+                    if verdict_dict.get("theft_detected"):
+                        st.error(
+                            f"🚨 **THEFT BEHAVIOR DETECTED ({verdict_dict['confidence_pct']}% confidence):** "
+                            f"{verdict_dict['behavior_type']} — {verdict_dict['description']}  \n"
+                            f"**Recommended Action:** {verdict_dict['recommended_action']}"
+                        )
+                    else:
+                        st.success(
+                            f"✅ **Normal Shopping Behavior ({verdict_dict['confidence_pct']}% confidence):** "
+                            f"{verdict_dict['description']}"
                         )
 
-            st.write("")
+                if ai_keyframes:
+                    with st.expander("🎞️ View 6 Extracted Keyframes Inspected by AI", expanded=False):
+                        kf_cols = st.columns(3)
+                        for i, kf in enumerate(ai_keyframes):
+                            display_kf = kf
+                            if verdict_dict and verdict_dict.get("theft_detected") and (i + 1) == verdict_dict.get("key_frame_index"):
+                                display_kf = draw_theft_bbox_on_frame(
+                                    kf,
+                                    verdict_dict.get("suspect_bbox_1000", [150, 220, 880, 780]),
+                                    "🚨 CONCEALMENT FRAME",
+                                )
+                            kf_cols[i % 3].image(display_kf, caption=f"Frame {i+1} / {len(ai_keyframes)}", use_container_width=True)
 
-            col_chart1, col_chart2 = st.columns(2, gap="large")
+    with col_arch:
+        st.markdown('<div class="chart-card">', unsafe_allow_html=True)
+        st.markdown("#### 🧠 How StockSense Behavioral Theft Detection Works")
+        st.markdown("""
+        **Behavioral Theft Detection** analyzes 5-frame motion sequences (`0s → 0.6s → 1.2s → 1.8s → 2.4s`) in real time without facial recognition:
 
-            with col_chart1:
-                st.markdown('<div class="chart-card">', unsafe_allow_html=True)
-                st.markdown("#### 📊 Top 5 SKUs by Unit Variance (SAP vs. Vision)")
-                st.caption("Highlights the 5 products with the largest physical-to-ERP gap.")
-                top5_var_df = df.sort_values(by="abs_variance", ascending=False).head(5).copy()
-                top5_var_df["Short Label"] = top5_var_df["name"].apply(lambda x: x[:28] + "…" if len(x) > 29 else x)
-                chart1_data = top5_var_df.set_index("Short Label")[["erp_qty", "physical_qty"]]
-                chart1_data.columns = ["SAP Book Qty", "AI Verified Qty"]
-                st.bar_chart(chart1_data, color=["#0B2C5F", "#00A86B"], horizontal=True, height=285)
-                st.markdown('</div>', unsafe_allow_html=True)
-
-            with col_chart2:
-                st.markdown('<div class="chart-card">', unsafe_allow_html=True)
-                st.markdown("#### 💸 Top 5 SKUs by Revenue at Risk (SAR)")
-                st.caption("Prioritizes shelf replenishment by highest financial exposure.")
-                top5_risk_df = df[df["rev_at_risk"] > 0].sort_values(by="rev_at_risk", ascending=False).head(5).copy()
-                if not top5_risk_df.empty:
-                    top5_risk_df["Short Label"] = top5_risk_df["name"].apply(lambda x: x[:28] + "…" if len(x) > 29 else x)
-                    chart2_data = top5_risk_df.set_index("Short Label")[["rev_at_risk"]]
-                    chart2_data.columns = ["Revenue at Risk (SAR)"]
-                    st.bar_chart(chart2_data, color="#0072CE", horizontal=True, height=285)
-                else:
-                    st.success("Zero phantom stock revenue leakage across all SKUs!")
-                st.markdown('</div>', unsafe_allow_html=True)
-
-            st.write("")
-
-            st.subheader(f"Live Store Inventory & SAP Discrepancy Ledger ({len(df)} SKUs)")
-
-            f_col1, f_col2, f_col3 = st.columns([1.2, 1.2, 1.6])
-            with f_col1:
-                cat_list = ["All Categories"] + sorted(df["category"].unique().tolist())
-                sel_cat = st.selectbox("Filter by Category", cat_list, key="mgr_cat")
-            with f_col2:
-                status_list = ["All Statuses", "Audited (> 0 Verified)", "🔴 Stockout", "🟠 Low Stock", "🟢 Optimal"]
-                sel_status = st.selectbox("Filter by Stock Status", status_list, key="mgr_status")
-            with f_col3:
-                tbl_search = st.text_input("Search SAP Material ID, Product (EN/AR), or Barcode", placeholder="Type to filter full SAP ledger...", key="mgr_search")
-
-            filtered_df = df.copy()
-            if sel_cat != "All Categories":
-                filtered_df = filtered_df[filtered_df["category"] == sel_cat]
-            if sel_status == "Audited (> 0 Verified)":
-                filtered_df = filtered_df[filtered_df["physical_qty"] > 0]
-            elif sel_status != "All Statuses":
-                filtered_df = filtered_df[filtered_df["status"] == sel_status]
-            if tbl_search.strip():
-                q = tbl_search.strip().lower()
-                filtered_df = filtered_df[
-                    filtered_df["sap_id"].str.lower().str.contains(q)
-                    | filtered_df["name"].str.lower().str.contains(q)
-                    | filtered_df["arabic_name"].str.lower().str.contains(q)
-                    | filtered_df["ean13"].str.lower().str.contains(q)
-                ]
-
-            display_df = filtered_df[[
-                "sap_id", "ean13", "category", "name", "arabic_name", "aisle",
-                "erp_qty", "physical_qty", "variance", "rev_at_risk", "status"
-            ]].copy()
-            display_df.columns = [
-                "SAP Material ID",
-                "EAN-13 Barcode",
-                "Category",
-                "Product (EN)",
-                "Product (AR)",
-                "Location",
-                "SAP Qty",
-                "Verified Qty",
-                "Variance",
-                "Rev. at Risk (SAR)",
-                "Status",
-            ]
-            st.dataframe(display_df, use_container_width=True, hide_index=True, height=620)
-
-        render_live_manager_dashboard()
+1. **Skeleton & Hand Trajectory Analysis:** Tracks wrist-to-shelf and wrist-to-pocket/bag movement across 5 consecutive frames.
+2. **Concealment & Sweeping Classification:** Distinguishes normal browsing/basket placement from:
+  - **Pocket / Bag Concealment:** Item removed from shelf and slipped into a pocket, backpack, or under clothing.
+  - **Rapid Shelf Sweeping:** Clearing multiple high-value items into a personal bag.
+3. **Instant Manager Alert Routing:** Locks a **red bounding box** onto the live camera screen, plays an audible chime, and dispatches a **Priority Security Alert** to the Manager's `Automated Store Alerts` tab.
+        """)
+        st.markdown("---")
+        st.markdown("#### 📡 Edge Telemetry & Privacy")
+        st.write("• **Privacy Compliance:** Anonymous Pose & Action Tracking (No Facial Recognition)")
+        st.write("• **Alert Latency:** < 2.5 seconds from gesture to Manager Alert")
+        st.markdown('</div>', unsafe_allow_html=True)
 
 # ==========================================
 # TAB 3: WORKFORCE & AUDITOR EFFICIENCY + ACCESS MANAGEMENT (MANAGER ONLY)
@@ -2086,182 +2184,126 @@ if tab_alerts is not None:
         render_automated_alerts()
 
 # ==========================================
-# TAB 5: BEHAVIORAL THEFT DETECTION (REV04: 5-FRAME 2.4S LIVE DETECTOR + CLIP TESTER)
+# TAB 5: MANAGER EXECUTIVE DASHBOARD (MANAGER ONLY)
 # ==========================================
-with tab_cctv:
-    st.subheader("🛡️ Behavioral Theft Detection")
-    st.caption("Analyzes a 5-frame sequence (2.4 seconds) on the mobile rear camera to detect item concealment in pockets/bags or rapid shelf sweeping in real time.")
-
-    col_cctv, col_arch = st.columns([1.25, 1], gap="large")
-
-    with col_cctv:
-        cam_select = st.selectbox(
-            "Select Store Zone / Camera Channel:",
-            [
-                "CAM-04 • Aisle C2 (Dairy & Infant Formula — High Shrinkage Zone)",
-                "CAM-07 • Aisle G1 (Personal Care & Cosmetics)",
-                "CAM-02 • Aisle A1 (Cooking Oils & Pantry)",
-            ],
-        )
-        aisle_label = cam_select.split("•")[1].strip() if "•" in cam_select else "Aisle C2"
-        cam_code = cam_select.split("•")[0].strip()
-
-        cctv_source = st.radio(
-            "Detection Mode:",
-            [
-                "📹 Live Camera Theft Detector",
-                "🎞️ Upload Test Video Clip (.mp4 / .mov)",
-            ],
-            horizontal=True,
-        )
-
-        if cctv_source == "📹 Live Camera Theft Detector":
-            cctv_event = mobile_theft_cam_component(
-                api_key=active_gemini_key,
-                cam_code=cam_code,
-                aisle=aisle_label,
-                key="mobile_theft_cam_rev04",
+if tab_dashboard is not None:
+    with tab_dashboard:
+        @st.fragment(run_every=4)
+        def render_live_manager_dashboard():
+            df = pd.DataFrame(shared_db["inventory"])
+            df["variance"] = df["physical_qty"] - df["erp_qty"]
+            df["abs_variance"] = df["variance"].abs()
+            df["rev_at_risk"] = df.apply(lambda r: abs(r["variance"]) * r["price"] if r["variance"] < 0 else 0.0, axis=1)
+            df["status"] = df.apply(
+                lambda r: "🔴 Stockout" if r["physical_qty"] == 0 else ("🟠 Low Stock" if r["physical_qty"] <= r["reorder_pt"] else "🟢 Optimal"),
+                axis=1,
             )
 
-            if isinstance(cctv_event, dict) and cctv_event.get("alert_id"):
-                al_id = cctv_event["alert_id"]
-                if st.session_state.last_cctv_alert_id != al_id:
-                    st.session_state.last_cctv_alert_id = al_id
-                    shared_db["theft_alerts"].insert(0, {
-                        "timestamp": cctv_event.get("timestamp", datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")),
-                        "camera_id": cctv_event.get("camera_id", cam_code),
-                        "aisle": cctv_event.get("aisle", aisle_label),
-                        "reported_by": current_user,
-                        "behavior_type": cctv_event.get("behavior_type", "Suspicious Concealment"),
-                        "confidence_pct": cctv_event.get("confidence_pct", 88),
-                        "description": cctv_event.get("description", "AI detected suspicious item concealment."),
-                        "recommended_action": cctv_event.get("recommended_action", "Continue live camera tracking, offer friendly aisle assistance, and notify licensed security supervisor near POS exit."),
-                    })
-                    st.toast("🚨 Theft alert dispatched to Manager Dashboard!", icon="🚨")
-                    st.rerun()
+            total_skus = len(df)
+            audited_skus = len(df[df["physical_qty"] > 0])
+            progress_pct = audited_skus / total_skus if total_skus > 0 else 0.0
+            total_erp = int(df["erp_qty"].sum())
+            total_phys = int(df["physical_qty"].sum())
+            accuracy = round((min(total_phys, total_erp) / total_erp) * 100, 1) if total_erp > 0 else 100.0
+            rev_risk = df["rev_at_risk"].sum()
+            alerts_count = len(df[df["physical_qty"] <= df["reorder_pt"]])
 
-            st.markdown("---")
-            st.markdown("##### ⚡ Quick Demo Trigger: Simulate Theft Alert")
-            sim_behavior = st.selectbox(
-                "Simulated Behavioral Event:",
-                [
-                    "Item Concealment in Jacket / Personal Bag (2 units removed from shelf)",
-                    "Rapid Shelf Sweeping into Backpack (High-Value Dairy/Formula)",
-                ],
-                key="sim_beh_select",
-            )
-            if st.button("🚨 Send Simulated Theft Alert to Manager", type="primary", use_container_width=True):
-                now_str = datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")
-                shared_db["theft_alerts"].insert(0, {
-                    "timestamp": now_str,
-                    "camera_id": cam_code,
-                    "aisle": aisle_label,
-                    "reported_by": current_user,
-                    "behavior_type": sim_behavior,
-                    "confidence_pct": 94,
-                    "description": f"Behavioral action model detected hand-to-bag concealment gesture at {aisle_label} without placing items in a store basket.",
-                    "recommended_action": "Continue live camera tracking, offer friendly customer assistance in aisle, and notify licensed security supervisor near POS exit.",
-                })
-                st.error(f"🚨 Theft alert dispatched at {now_str} to Manager's Automated Store Alerts!")
-                st.rerun()
+            st.markdown(f"### 📡 Live Store Audit Progress: **{audited_skus} / {total_skus} SKUs Verified** ({progress_pct*100:.0f}%)")
+            st.progress(progress_pct)
+            st.caption(f"Auto-syncing live from field auditors • Last SAP status: {shared_db['last_sync']}")
 
-        else:
-            cctv_clip = st.file_uploader("Upload Aisle Video Clip (.mp4, .mov)", type=["mp4", "mov", "avi"])
-            if cctv_clip is not None:
-                raw_bytes = cctv_clip.read()
-                file_sig = f"{cctv_clip.name}_{len(raw_bytes)}"
-                if st.session_state.last_cctv_file_sig != file_sig:
-                    st.session_state.last_cctv_file_sig = file_sig
-                    st.session_state.last_cctv_verdict = None
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Field Audit Progress", f"{audited_skus} / {total_skus} SKUs", f"{total_phys} physical units counted")
+            k2.metric("Inventory Accuracy", f"{accuracy}%", f"{total_phys - total_erp:+d} units vs SAP")
+            k3.metric("Revenue at Risk", f"SAR {rev_risk:,.2f}", "Phantom stock exposure", delta_color="inverse")
+            k4.metric("Active Alerts", f"{alerts_count} Stock | {len(shared_db['theft_alerts'])} Security", "SAP PO & Theft triggers")
 
-                h264_bytes, preview_frames, ai_keyframes, duration_sec = prepare_cctv_browser_playback(raw_bytes)
-
-                verdict_dict = st.session_state.last_cctv_verdict
-                evidence_img = None
-                if verdict_dict and verdict_dict.get("theft_detected") and ai_keyframes:
-                    k_idx = min(len(ai_keyframes) - 1, max(0, int(verdict_dict.get("key_frame_index", len(ai_keyframes))) - 1))
-                    evidence_img = draw_theft_bbox_on_frame(
-                        ai_keyframes[k_idx],
-                        verdict_dict.get("suspect_bbox_1000", [150, 220, 880, 780]),
-                        f"🚨 {verdict_dict['behavior_type']} ({verdict_dict['confidence_pct']}%)",
-                    )
-
-                render_cctv_monitor_box(
-                    cam_code=cam_code,
-                    aisle_label=aisle_label,
-                    h264_bytes=h264_bytes,
-                    preview_frames=preview_frames,
-                    duration_sec=duration_sec,
-                    verdict=verdict_dict,
-                    evidence_frame=evidence_img,
-                )
-
-                if st.button("🔍 Run Behavioral Theft Analysis on Video Clip", type="primary", use_container_width=True):
-                    with st.spinner("Analyzing shopper posture & hand-to-pocket concealment across frames..."):
-                        try:
-                            if not ai_keyframes:
-                                st.error("Could not read frames from uploaded video clip.")
-                            else:
-                                verdict = analyze_cctv_theft_behavior(ai_keyframes, cam_code, active_gemini_key)
-                                st.session_state.last_cctv_verdict = verdict.model_dump()
-                                now_str = datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")
-                                if verdict.theft_detected:
-                                    shared_db["theft_alerts"].insert(0, {
-                                        "timestamp": now_str,
-                                        "camera_id": cam_code,
-                                        "aisle": aisle_label,
-                                        "reported_by": current_user,
-                                        "behavior_type": verdict.behavior_type,
-                                        "confidence_pct": verdict.confidence_pct,
-                                        "description": verdict.description,
-                                        "recommended_action": verdict.recommended_action,
-                                    })
-                                    st.rerun()
-                                else:
-                                    st.rerun()
-                        except Exception as ex:
-                            st.error(f"Video analysis error: {ex}")
-
-                if verdict_dict:
-                    if verdict_dict.get("theft_detected"):
-                        st.error(
-                            f"🚨 **THEFT BEHAVIOR DETECTED ({verdict_dict['confidence_pct']}% confidence):** "
-                            f"{verdict_dict['behavior_type']} — {verdict_dict['description']}  \n"
-                            f"**Recommended Action:** {verdict_dict['recommended_action']}"
-                        )
-                    else:
-                        st.success(
-                            f"✅ **Normal Shopping Behavior ({verdict_dict['confidence_pct']}% confidence):** "
-                            f"{verdict_dict['description']}"
+            if shared_db["activity_log"]:
+                with st.expander(f"📲 Live Field Auditor Feed ({len(shared_db['activity_log'])} scans received)", expanded=True):
+                    for log in shared_db["activity_log"][:5]:
+                        matched_txt = ", ".join(log["matched"]) if log["matched"] else "Unmapped catalog item"
+                        who = log.get("user", "Field Auditor")
+                        st.markdown(
+                            f"<div class='feed-item'><strong>[{log['timestamp']}] 👤 {who} ({log['source']}):</strong> {matched_txt}</div>",
+                            unsafe_allow_html=True,
                         )
 
-                if ai_keyframes:
-                    with st.expander("🎞️ View 6 Extracted Keyframes Inspected by AI", expanded=False):
-                        kf_cols = st.columns(3)
-                        for i, kf in enumerate(ai_keyframes):
-                            display_kf = kf
-                            if verdict_dict and verdict_dict.get("theft_detected") and (i + 1) == verdict_dict.get("key_frame_index"):
-                                display_kf = draw_theft_bbox_on_frame(
-                                    kf,
-                                    verdict_dict.get("suspect_bbox_1000", [150, 220, 880, 780]),
-                                    "🚨 CONCEALMENT FRAME",
-                                )
-                            kf_cols[i % 3].image(display_kf, caption=f"Frame {i+1} / {len(ai_keyframes)}", use_container_width=True)
+            st.write("")
 
-    with col_arch:
-        st.markdown('<div class="chart-card">', unsafe_allow_html=True)
-        st.markdown("#### 🧠 How StockSense Behavioral Theft Detection Works")
-        st.markdown("""
-        **Behavioral Theft Detection** analyzes 5-frame motion sequences (`0s → 0.6s → 1.2s → 1.8s → 2.4s`) in real time without facial recognition:
+            col_chart1, col_chart2 = st.columns(2, gap="large")
 
-1. **Skeleton & Hand Trajectory Analysis:** Tracks wrist-to-shelf and wrist-to-pocket/bag movement across 5 consecutive frames.
-2. **Concealment & Sweeping Classification:** Distinguishes normal browsing/basket placement from:
-  - **Pocket / Bag Concealment:** Item removed from shelf and slipped into a pocket, backpack, or under clothing.
-  - **Rapid Shelf Sweeping:** Clearing multiple high-value items into a personal bag.
-3. **Instant Manager Alert Routing:** Locks a **red bounding box** onto the live camera screen, plays an audible chime, and dispatches a **Priority Security Alert** to the Manager's `Automated Store Alerts` tab.
-        """)
-        st.markdown("---")
-        st.markdown("#### 📡 Edge Telemetry & Privacy")
-        st.write("• **Privacy Compliance:** Anonymous Pose & Action Tracking (No Facial Recognition)")
-        st.write("• **Alert Latency:** < 2.5 seconds from gesture to Manager Alert")
-        st.markdown('</div>', unsafe_allow_html=True)
+            with col_chart1:
+                st.markdown('<div class="chart-card">', unsafe_allow_html=True)
+                st.markdown("#### 📊 Top 5 SKUs by Unit Variance (SAP vs. Vision)")
+                st.caption("Highlights the 5 products with the largest physical-to-ERP gap.")
+                top5_var_df = df.sort_values(by="abs_variance", ascending=False).head(5).copy()
+                top5_var_df["Short Label"] = top5_var_df["name"].apply(lambda x: x[:28] + "…" if len(x) > 29 else x)
+                chart1_data = top5_var_df.set_index("Short Label")[["erp_qty", "physical_qty"]]
+                chart1_data.columns = ["SAP Book Qty", "AI Verified Qty"]
+                st.bar_chart(chart1_data, color=["#0B2C5F", "#00A86B"], horizontal=True, height=285)
+                st.markdown('</div>', unsafe_allow_html=True)
+
+            with col_chart2:
+                st.markdown('<div class="chart-card">', unsafe_allow_html=True)
+                st.markdown("#### 💸 Top 5 SKUs by Revenue at Risk (SAR)")
+                st.caption("Prioritizes shelf replenishment by highest financial exposure.")
+                top5_risk_df = df[df["rev_at_risk"] > 0].sort_values(by="rev_at_risk", ascending=False).head(5).copy()
+                if not top5_risk_df.empty:
+                    top5_risk_df["Short Label"] = top5_risk_df["name"].apply(lambda x: x[:28] + "…" if len(x) > 29 else x)
+                    chart2_data = top5_risk_df.set_index("Short Label")[["rev_at_risk"]]
+                    chart2_data.columns = ["Revenue at Risk (SAR)"]
+                    st.bar_chart(chart2_data, color="#0072CE", horizontal=True, height=285)
+                else:
+                    st.success("Zero phantom stock revenue leakage across all SKUs!")
+                st.markdown('</div>', unsafe_allow_html=True)
+
+            st.write("")
+
+            st.subheader(f"Live Store Inventory & SAP Discrepancy Ledger ({len(df)} SKUs)")
+
+            f_col1, f_col2, f_col3 = st.columns([1.2, 1.2, 1.6])
+            with f_col1:
+                cat_list = ["All Categories"] + sorted(df["category"].unique().tolist())
+                sel_cat = st.selectbox("Filter by Category", cat_list, key="mgr_cat")
+            with f_col2:
+                status_list = ["All Statuses", "Audited (> 0 Verified)", "🔴 Stockout", "🟠 Low Stock", "🟢 Optimal"]
+                sel_status = st.selectbox("Filter by Stock Status", status_list, key="mgr_status")
+            with f_col3:
+                tbl_search = st.text_input("Search SAP Material ID, Product (EN/AR), or Barcode", placeholder="Type to filter full SAP ledger...", key="mgr_search")
+
+            filtered_df = df.copy()
+            if sel_cat != "All Categories":
+                filtered_df = filtered_df[filtered_df["category"] == sel_cat]
+            if sel_status == "Audited (> 0 Verified)":
+                filtered_df = filtered_df[filtered_df["physical_qty"] > 0]
+            elif sel_status != "All Statuses":
+                filtered_df = filtered_df[filtered_df["status"] == sel_status]
+            if tbl_search.strip():
+                q = tbl_search.strip().lower()
+                filtered_df = filtered_df[
+                    filtered_df["sap_id"].str.lower().str.contains(q)
+                    | filtered_df["name"].str.lower().str.contains(q)
+                    | filtered_df["arabic_name"].str.lower().str.contains(q)
+                    | filtered_df["ean13"].str.lower().str.contains(q)
+                ]
+
+            display_df = filtered_df[[
+                "sap_id", "ean13", "category", "name", "arabic_name", "aisle",
+                "erp_qty", "physical_qty", "variance", "rev_at_risk", "status"
+            ]].copy()
+            display_df.columns = [
+                "SAP Material ID",
+                "EAN-13 Barcode",
+                "Category",
+                "Product (EN)",
+                "Product (AR)",
+                "Location",
+                "SAP Qty",
+                "Verified Qty",
+                "Variance",
+                "Rev. at Risk (SAR)",
+                "Status",
+            ]
+            st.dataframe(display_df, use_container_width=True, hide_index=True, height=620)
+
+        render_live_manager_dashboard()
